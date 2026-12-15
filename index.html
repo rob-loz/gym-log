@@ -88,6 +88,11 @@ input[type=date]{padding:8px 10px}
 .auth input{width:100%;padding:11px 12px}
 .auth .row{display:flex;flex-wrap:wrap;gap:8px}
 .btn{font:600 1rem var(--display);letter-spacing:.04em;text-transform:uppercase;border:1px solid var(--line);background:transparent;color:var(--ink);border-radius:10px;padding:10px 16px;cursor:pointer}
+.savebar{position:sticky;bottom:0;z-index:5;display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--bg);padding:10px 0 calc(10px + env(safe-area-inset-bottom,0px));border-top:1px solid var(--line)}
+.savebar .btn{min-width:10rem;padding:13px 22px;font-size:1.1rem}
+.btn:disabled{opacity:.45;cursor:default}
+.save-hint{font-size:.85rem;color:var(--muted)}
+.save-hint.err{color:var(--sore)}
 .btn.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent}
 .auth .msg{min-height:1.2em;font-size:.88rem}
 .auth .msg.err{color:var(--sore)}
@@ -132,6 +137,11 @@ input[type=date]{padding:8px 10px}
     <textarea id="sessNote" placeholder="How did today feel overall? Knee, elbow, energy…"></textarea>
   </div>
 
+  <div class="savebar">
+    <button id="saveBtn" class="btn primary" type="button" disabled>Save workout</button>
+    <span id="saveHint" class="save-hint" role="status">Nothing to save yet</span>
+  </div>
+
   <section class="hist" aria-labelledby="histH">
     <h2 id="histH">History</h2>
     <div id="hist"><p class="empty">Your saved sessions will appear here.</p></div>
@@ -173,7 +183,7 @@ const clone=o=>JSON.parse(JSON.stringify(o));
 function todayStr(){const d=new Date();return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");}
 function fmtDate(s){const d=new Date(s+"T12:00:00");return d.toLocaleDateString("en-AU",{weekday:"short",day:"numeric",month:"short"});}
 
-let db=false, sb=null, user=null, sessions=[], state=null, touched=false, saveTimer=null, writing=Promise.resolve(), firstSnap=true;
+let db=false, sb=null, user=null, sessions=[], state=null, touched=false, editSeq=0, saving=false, firstSnap=true;
 
 function freshState(date,w){
   const items=PLANS[w].items.map(i=>Object.assign(clone(i),{feel:"",note:""}));
@@ -250,33 +260,45 @@ function renderItem(it,idx){
 }
 
 function setStatus(t,err){const s=$("status");s.textContent=t;s.classList.toggle("err",!!err);}
-function touch(){
-  touched=true;
-  if(!db){setStatus("Sign in to save.",true);return;}
-  setStatus("Unsaved changes…");
-  clearTimeout(saveTimer); saveTimer=setTimeout(save,1200);
+function hint(t,err){const h=$("saveHint");h.textContent=t;h.classList.toggle("err",!!err);}
+function syncSave(){
+  const b=$("saveBtn");
+  b.disabled=!db||!touched||saving;
+  b.textContent=saving?"Saving…":"Save workout";
 }
-function save(){
+function touch(){
+  touched=true; editSeq++;
+  if(!db){setStatus("Sign in to save.",true);hint("Sign in to save.",true);syncSave();return;}
+  setStatus("Not saved yet. Tap Save workout.");
+  hint("Not logged until you tap Save");
+  syncSave();
+}
+async function save(){
+  if(!db||!touched||saving)return;
+  const seq=editSeq;
   const snap=clone(state); snap.savedAt=new Date().toISOString();
   const id=snap.date+"-"+snap.workout;
-  writing=writing.then(()=>{
-    setStatus("Saving…");
-    return sb.from("sessions").upsert({user_id:user.id,session_key:id,data:snap,updated_at:new Date().toISOString()},{onConflict:"user_id,session_key"})
-      .then(({error})=>{
-        if(error)throw error;
-        const row={id,data:snap},i=sessions.findIndex(x=>x.id===id);
-        if(i>=0)sessions[i]=row;else sessions.push(row);
-        renderHistory();
-      });
-  })
-    .then(()=>setStatus("Saved "+new Date().toLocaleTimeString("en-AU",{hour:"numeric",minute:"2-digit"})))
-    .catch(()=>setStatus("Couldn't save. Check your connection and edit again.",true));
+  saving=true; syncSave(); setStatus("Saving…"); hint("Saving…");
+  try{
+    const {error}=await sb.from("sessions").upsert({user_id:user.id,session_key:id,data:snap,updated_at:new Date().toISOString()},{onConflict:"user_id,session_key"});
+    if(error)throw error;
+    const row={id,data:snap},i=sessions.findIndex(x=>x.id===id);
+    if(i>=0)sessions[i]=row;else sessions.push(row);
+    renderHistory();
+    const t=new Date().toLocaleTimeString("en-AU",{hour:"numeric",minute:"2-digit"});
+    if(seq===editSeq){touched=false;setStatus("Saved "+t);hint("Saved "+t);}
+    else{setStatus("Saved "+t+". Newer edits not saved yet.");hint("Newer edits not logged until you tap Save");}
+  }catch(e){
+    setStatus("Couldn't save. Check your connection and tap Save again.",true);
+    hint("Couldn't save. Tap Save workout to try again.",true);
+  }
+  saving=false; syncSave();
 }
 
 function renderHistory(){
   const h=$("hist"); h.replaceChildren();
   const rows=[...sessions].sort((a,b)=>a.data.date<b.data.date?1:-1);
-  if(!rows.length){h.appendChild(el("p",{class:"empty"},"No sessions saved yet. Fill in today's workout and it saves automatically."));return;}
+  if(!rows.length){h.appendChild(el("p",{class:"empty"},"No sessions saved yet. Fill in today's workout and tap Save workout."));return;}
   rows.forEach(s=>{
     const d=el("details",{class:"h-item"}); const sm=el("summary");
     sm.appendChild(el("span",{class:"badge"},s.data.workout));
@@ -295,12 +317,19 @@ function renderHistory(){
     d.appendChild(ul);
     if(s.data.note) d.appendChild(el("p",{class:"cue"},s.data.note));
     const open=el("button",{class:"linkbtn",type:"button"},"Open to edit");
-    open.onclick=()=>{loadState(s.data.date,s.data.workout);window.scrollTo({top:0,behavior:"smooth"});};
+    open.onclick=()=>{switchTo(s.data.date,s.data.workout);window.scrollTo({top:0,behavior:"smooth"});};
     d.appendChild(open); h.appendChild(d);
   });
 }
 
-function switchTo(date,w){clearTimeout(saveTimer); if(touched&&db)save(); touched=false; loadState(date,w);}
+function switchTo(date,w){
+  if(date===state.date&&w===state.workout)return;
+  if(touched&&!confirm("You have changes that aren't saved. Discard them?")){render();return;}
+  touched=false; syncSave(); hint("Nothing to save yet"); setStatus("Ready. Tap Save workout to log it.");
+  loadState(date,w);
+}
+$("saveBtn").onclick=save;
+window.addEventListener("beforeunload",e=>{if(touched){e.preventDefault();e.returnValue="";}});
 $("wA").onclick=()=>switchTo(state.date,"A");
 $("wB").onclick=()=>switchTo(state.date,"B");
 $("date").onchange=e=>{if(e.target.value)switchTo(e.target.value,state.workout);};
@@ -330,11 +359,11 @@ async function enter(){
     clearTimeout(timer);
     if(!touched)loadState(todayStr(),pickWorkout());
     renderHistory();
-    setStatus("Ready. Changes save automatically.");
+    setStatus("Ready. Tap Save workout to log it.");syncSave();
   }catch(e){clearTimeout(timer);setStatus("History unavailable right now.",true);}
 }
 function leave(){
-  db=false; user=null; sessions=[]; touched=false;
+  db=false; user=null; sessions=[]; touched=false; syncSave();
   wrap.classList.add("signedout");
   authMsg("");
 }
